@@ -1,5 +1,10 @@
 // ESPectre 控制台 —— 单文件零依赖 GUI
 // 一键切换玩法 A/B、显示双板与网络状态、打开网页工具
+//
+// 两个版本：
+//   默认（有图版）  : 直接 build.bat，右侧嵌入背景图，窗口 980x640
+//   no_bg（无图版）  : build-nobg.bat，编译时加 --cfg no_bg，
+//                      不嵌入任何图片，窗口收窄到面板宽度 580x640
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case, non_camel_case_types, unused)]
 
@@ -34,7 +39,10 @@ const C_RED: u32 = rgb(0xC4, 0x2B, 0x1C);
 const C_YELLOW: u32 = rgb(0xB8, 0x6E, 0x00);
 
 // ---------- 逻辑布局（96 DPI 基准，实际按 scale 放大）----------
-const WIN_W: i32 = 980;
+#[cfg(not(no_bg))]
+const WIN_W: i32 = 980; // 有图版：左侧面板 + 右侧背景图
+#[cfg(no_bg)]
+const WIN_W: i32 = 580; // 无图版：只有左侧面板
 const WIN_H: i32 = 640;
 const PANEL_W: i32 = 580;
 
@@ -46,6 +54,8 @@ const BTN_GAME: i32 = 5;
 const BTN_THEREMIN: i32 = 6;
 const BTN_CSI: i32 = 7;
 
+// 背景图只在有图版编译进来；无图版连 bg.bmp 都不读，exe 体积小一半
+#[cfg(not(no_bg))]
 static BG_BMP: &[u8] = include_bytes!("bg.bmp");
 
 // ---------- 全局 ----------
@@ -793,23 +803,28 @@ unsafe fn draw_logs(hdc: HDC, f: &Fonts, st: &State) {
 }
 
 unsafe fn draw_all(hdc: HDC, w: i32, h: i32) {
-    // 左面板底色
+    // 面板底色（有图版只铺到 PANEL_W，无图版铺满整个窗口）
     let br = CreateSolidBrush(C_PANEL);
+    #[cfg(not(no_bg))]
     let r = rc(0, 0, px(PANEL_W), h);
+    #[cfg(no_bg)]
+    let r = rc(0, 0, w, h);
     SelectObject(hdc, br as HGDIOBJ);
     Rectangle(hdc, r.left, r.top, r.right, r.bottom);
     DeleteObject(br as HGDIOBJ);
 
-    // 右侧背景图
-    if let Some(Some(bg)) = BG.get() {
-        bg.draw(hdc, rc(px(PANEL_W), 0, w, h));
+    // 右侧背景图 + 分隔线：仅有图版
+    #[cfg(not(no_bg))]
+    {
+        if let Some(Some(bg)) = BG.get() {
+            bg.draw(hdc, rc(px(PANEL_W), 0, w, h));
+        }
+        let pen = CreatePen(0, px(1).max(1), C_BLACK);
+        let op = SelectObject(hdc, pen as HGDIOBJ);
+        Rectangle(hdc, px(PANEL_W) - px(1), 0, px(PANEL_W) + px(1), h);
+        SelectObject(hdc, op);
+        DeleteObject(pen as HGDIOBJ);
     }
-    // 分隔线
-    let pen = CreatePen(0, px(1).max(1), C_BLACK);
-    let op = SelectObject(hdc, pen as HGDIOBJ);
-    Rectangle(hdc, px(PANEL_W) - px(1), 0, px(PANEL_W) + px(1), h);
-    SelectObject(hdc, op);
-    DeleteObject(pen as HGDIOBJ);
 
     let g = FONTS.lock().unwrap_or_else(|e| e.into_inner());
     let f = match g.as_ref() {
@@ -906,7 +921,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if dpi > 0 {
                 SCALE_MILLI.store(((dpi as f64 / 96.0) * 1000.0) as u32, Ordering::Relaxed);
             }
-            BG.set(BgImage::from_bmp(BG_BMP)).ok();
+            #[cfg(not(no_bg))]
+            {
+                BG.set(BgImage::from_bmp(BG_BMP)).ok();
+            }
             init_fonts();
             init_btns();
             SetTimer(hwnd, 1, 2500, std::ptr::null_mut());
