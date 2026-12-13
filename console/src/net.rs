@@ -16,6 +16,170 @@ extern "system" {
     fn SendARP(dest: u32, src: u32, mac: *mut u8, len: *mut u32) -> u32;
 }
 
+// ---------- WlanAPI：读信道不依赖系统语言 ----------
+// netsh 的字段名跟着系统语言变（简中「信道」、英文「Channel」等），
+// 用中文关键字去匹配在非简体中文系统上会读不到，所以优先走这个 API。
+#[repr(C)]
+struct WlanInterfaceInfo {
+    guid: [u8; 16],
+    desc: [u16; 256],
+    state: u32,
+}
+
+#[repr(C)]
+struct WlanInterfaceInfoList {
+    count: u32,
+    index: u32,
+    // 后面紧跟 count 个 WlanInterfaceInfo
+}
+
+#[link(name = "wlanapi")]
+extern "system" {
+    fn WlanOpenHandle(
+        version: u32,
+        reserved: *mut u8,
+        negotiated: *mut u32,
+        handle: *mut isize,
+    ) -> u32;
+    fn WlanCloseHandle(handle: isize, reserved: *mut u8) -> u32;
+    fn WlanEnumInterfaces(handle: isize, reserved: *mut u8, list: *mut *mut u8) -> u32;
+    fn WlanQueryInterface(
+        handle: isize,
+        guid: *const u8,
+        opcode: u32,
+        reserved: *mut u8,
+        data_size: *mut u32,
+        data: *mut *mut u8,
+        value_type: *mut u32,
+    ) -> u32;
+    fn WlanFreeMemory(mem: *mut u8);
+}
+
+const WLAN_INTF_OPCODE_CURRENT_CONNECTION: u32 = 7;
+const WLAN_INTF_OPCODE_CHANNEL_NUMBER: u32 = 8;
+const WLAN_INTERFACE_STATE_CONNECTED: u32 = 1;
+
+/// 用 WlanAPI 读当前连接的信道。读不到返回 0。
+pub fn wifi_channel_api() -> i32 {
+    unsafe {
+        let mut handle: isize = 0;
+        let mut negotiated: u32 = 0;
+        if WlanOpenHandle(2, std::ptr::null_mut(), &mut negotiated, &mut handle) != 0 {
+            return 0;
+        }
+
+        let mut result = 0i32;
+        let mut list: *mut u8 = std::ptr::null_mut();
+        if WlanEnumInterfaces(handle, std::ptr::null_mut(), &mut list) == 0 && !list.is_null() {
+            let head = list as *const WlanInterfaceInfoList;
+            let count = (*head).count as usize;
+            let base = list.add(std::mem::size_of::<WlanInterfaceInfoList>())
+                as *const WlanInterfaceInfo;
+
+            for i in 0..count {
+                let info = &*base.add(i);
+                if info.state != WLAN_INTERFACE_STATE_CONNECTED {
+                    continue;
+                }
+                let mut data_size: u32 = 0;
+                let mut data: *mut u8 = std::ptr::null_mut();
+                let mut value_type: u32 = 0;
+                if WlanQueryInterface(
+                    handle,
+                    info.guid.as_ptr(),
+                    WLAN_INTF_OPCODE_CHANNEL_NUMBER,
+                    std::ptr::null_mut(),
+                    &mut data_size,
+                    &mut data,
+                    &mut value_type,
+                ) == 0
+                    && !data.is_null()
+                    && data_size >= 4
+                {
+                    result = *(data as *const u32) as i32;
+                    WlanFreeMemory(data);
+                    break;
+                }
+                if !data.is_null() {
+                    WlanFreeMemory(data);
+                }
+            }
+            WlanFreeMemory(list);
+        }
+
+        WlanCloseHandle(handle, std::ptr::null_mut());
+        result
+    }
+}
+
+/// 用 WlanAPI 读当前连接的 SSID（UTF-16）。读不到返回空串。
+pub fn wifi_ssid_api() -> String {
+    unsafe {
+        let mut handle: isize = 0;
+        let mut negotiated: u32 = 0;
+        if WlanOpenHandle(2, std::ptr::null_mut(), &mut negotiated, &mut handle) != 0 {
+            return String::new();
+        }
+
+        let mut result = String::new();
+        let mut list: *mut u8 = std::ptr::null_mut();
+        if WlanEnumInterfaces(handle, std::ptr::null_mut(), &mut list) == 0 && !list.is_null() {
+            let head = list as *const WlanInterfaceInfoList;
+            let count = (*head).count as usize;
+            let base = list.add(std::mem::size_of::<WlanInterfaceInfoList>())
+                as *const WlanInterfaceInfo;
+
+            'outer: for i in 0..count {
+                let info = &*base.add(i);
+                if info.state != WLAN_INTERFACE_STATE_CONNECTED {
+                    continue;
+                }
+                let mut data_size: u32 = 0;
+                let mut data: *mut u8 = std::ptr::null_mut();
+                let mut value_type: u32 = 0;
+                if WlanQueryInterface(
+                    handle,
+                    info.guid.as_ptr(),
+                    WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+                    std::ptr::null_mut(),
+                    &mut data_size,
+                    &mut data,
+                    &mut value_type,
+                ) == 0
+                    && !data.is_null()
+                {
+                    // WLAN_CONNECTION_ATTRIBUTES:
+                    //   isState: u32
+                    //   wlanConnectionMode: u32
+                    //   strProfileName: [u16; 256]
+                    //   wlanAssociationAttributes:
+                    //     dot11Ssid: { uSSIDLength: u32, ucSSID: [u8; 32] }
+                    let ssid_len_off = 4 + 4 + 512;
+                    if data_size as usize >= ssid_len_off + 4 + 32 {
+                        let len_ptr = data.add(ssid_len_off) as *const u32;
+                        let len = (*len_ptr as usize).min(32);
+                        if len > 0 {
+                            let ssid_bytes =
+                                std::slice::from_raw_parts(data.add(ssid_len_off + 4), len);
+                            result = String::from_utf8_lossy(ssid_bytes).to_string();
+                        }
+                    }
+                    WlanFreeMemory(data);
+                    if !result.is_empty() {
+                        break 'outer;
+                    }
+                } else if !data.is_null() {
+                    WlanFreeMemory(data);
+                }
+            }
+            WlanFreeMemory(list);
+        }
+
+        WlanCloseHandle(handle, std::ptr::null_mut());
+        result
+    }
+}
+
 // ---------- 隐藏窗口执行外部命令 ----------
 pub fn hidden(args: &[&str]) -> Vec<u8> {
     if args.is_empty() {
@@ -299,6 +463,7 @@ pub fn scan_subnet(base: &str, timeout_ms: u64) -> Vec<String> {
 
 // ---------- WiFi ----------
 /// 返回 (SSID, 信道)。信道 0 表示读不到。
+/// 优先用 WlanAPI（不受系统语言影响），失败再退回解析 netsh 输出。
 pub fn wifi_info() -> (String, i32) {
     let b = hidden(&["netsh", "wlan", "show", "interfaces"]);
     let mut ssid = String::new();
@@ -322,6 +487,14 @@ pub fn wifi_info() -> (String, i32) {
                 ch = val.parse().unwrap_or(0);
             }
         }
+    }
+
+    // netsh 在非简体中文系统上字段名对不上，用 API 补一遍
+    if ssid.is_empty() {
+        ssid = wifi_ssid_api();
+    }
+    if ch == 0 {
+        ch = wifi_channel_api();
     }
     (ssid, ch)
 }
